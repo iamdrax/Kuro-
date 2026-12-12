@@ -1923,7 +1923,7 @@ local function BuildHeroModule(tab, options)
 		window.FabCount = window.FabCount + 1
 		CreateFab(window, string.sub(options.Name or "K", 1, 1), 0.5 + (window.FabCount - 1) * 0.09, function()
 			Set(not obj.Value)
-		end})
+		end)
 	end
 
 	entry = MakeFlag(tab.Window, options, options.Default and true or false, Set)
@@ -3688,7 +3688,7 @@ local function ApplyTimeOfDay()
 		clockTime = 6.4
 	elseif Cfg.TimeOfDay == "Dusk" then
 		clockTime = 18.2
-	elif Cfg.TimeOfDay == "Night" then
+	elseif Cfg.TimeOfDay == "Night" then
 		clockTime = 0.2
 	end
 	pcall(function()
@@ -3779,7 +3779,7 @@ local function EnsureVisuals()
 				highlight.Name = "KuroBall"
 				highlight.Adornee = ball
 				highlight.Parent = ball
-			end}
+			end
 			highlight.FillColor = Cfg.TracerColor
 			highlight.OutlineColor = Cfg.TracerColor
 			highlight.FillTransparency = 0.65
