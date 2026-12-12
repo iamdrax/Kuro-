@@ -1553,7 +1553,7 @@ local function BuildKeybind(container, options)
 					if options.Callback then
 						options.Callback(false)
 					end
-				end})
+				end)
 			end
 		end)
 	end
@@ -1904,7 +1904,7 @@ local function BuildHeroModule(tab, options)
 				bind = captured
 			end
 			RefreshBadge()
-		end})
+		end)
 	end)
 
 	Connect(UserInputService.InputBegan, function(input, processed)
@@ -1923,7 +1923,7 @@ local function BuildHeroModule(tab, options)
 		window.FabCount = window.FabCount + 1
 		CreateFab(window, string.sub(options.Name or "K", 1, 1), 0.5 + (window.FabCount - 1) * 0.09, function()
 			Set(not obj.Value)
-		end)
+		end})
 	end
 
 	entry = MakeFlag(tab.Window, options, options.Default and true or false, Set)
@@ -3090,6 +3090,7 @@ function Kuro:Destroy()
 	ActiveDrag = nil
 end
 
+
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
 
@@ -3687,7 +3688,7 @@ local function ApplyTimeOfDay()
 		clockTime = 6.4
 	elseif Cfg.TimeOfDay == "Dusk" then
 		clockTime = 18.2
-	elseif Cfg.TimeOfDay == "Night" then
+	elif Cfg.TimeOfDay == "Night" then
 		clockTime = 0.2
 	end
 	pcall(function()
@@ -3778,7 +3779,7 @@ local function EnsureVisuals()
 				highlight.Name = "KuroBall"
 				highlight.Adornee = ball
 				highlight.Parent = ball
-			end
+			end}
 			highlight.FillColor = Cfg.TracerColor
 			highlight.OutlineColor = Cfg.TracerColor
 			highlight.FillTransparency = 0.65
