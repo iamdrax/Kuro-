@@ -1553,7 +1553,7 @@ local function BuildKeybind(container, options)
 					if options.Callback then
 						options.Callback(false)
 					end
-				end)
+				end})
 			end
 		end)
 	end
@@ -1904,7 +1904,7 @@ local function BuildHeroModule(tab, options)
 				bind = captured
 			end
 			RefreshBadge()
-		end)
+		end})
 	end)
 
 	Connect(UserInputService.InputBegan, function(input, processed)
@@ -3090,6 +3090,902 @@ function Kuro:Destroy()
 	ActiveDrag = nil
 end
 
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+
+local VirtualUser = nil
+do
+	local ok, service = pcall(function()
+		return game:GetService("VirtualUser")
+	end)
+	if ok then
+		VirtualUser = service
+	end
+end
+
+local Alive = true
+
+local Cfg = {
+	AutoParry = false,
+	Prediction = 0.18,
+	FaceTarget = true,
+	Distance = 14,
+	DelayMin = 0.05,
+	DelayMax = 0.18,
+	Priority = "Closest",
+	TracerColor = Color3.fromRGB(94, 148, 255),
+	AntiDribble = false,
+	SpamInterval = 0.13,
+	SafeMode = true,
+	PlayerESP = false,
+	NameTags = false,
+	ESPBoxColor = Color3.fromRGB(255, 255, 255),
+	Tracers = false,
+	TracerOrigin = "Bottom",
+	FullBright = false,
+	TimeOfDay = "Day",
+	FieldOfView = 70,
+	BallHighlight = false,
+	BallTracer = false,
+	WalkSpeed = 16,
+	JumpPower = 50,
+	InfiniteJump = false,
+	AntiAFK = false,
+}
+
+local FireLog = {}
+local LastFire = 0
+local BlockUntil = 0
+local ParryRemote = nil
+local ParrySignal = nil
+local ParryController = nil
+local ParryState = { Phase = "Idle", Token = 0, LastParry = 0, Burst = 0 }
+local LightingBackup = nil
+local BoostActive = false
+local TracerLines = {}
+local BallTracerLine = nil
+local DrawingOK = false
+local LastDribbleImmunity = 0
+
+do
+	local ok = pcall(function()
+		local test = Drawing.new("Line")
+		test:Remove()
+	end)
+	DrawingOK = ok
+end
+
+local function GetBalls()
+	local balls = {}
+	local folder = workspace:FindFirstChild("Balls")
+	if folder then
+		for _, child in ipairs(folder:GetChildren()) do
+			if child:IsA("BasePart") then
+				table.insert(balls, child)
+			end
+		end
+	end
+	if #balls == 0 then
+		local main = workspace:FindFirstChild("Ball")
+		if main and main:IsA("BasePart") then
+			table.insert(balls, main)
+		end
+	end
+	local real = {}
+	for _, ball in ipairs(balls) do
+		local ok, value = pcall(ball.GetAttribute, ball, "realBall")
+		if ok and value == true then
+			table.insert(real, ball)
+		end
+	end
+	if #real > 0 then
+		return real
+	end
+	return balls
+end
+
+local function GetBallTarget(ball)
+	local ok, value = pcall(ball.GetAttribute, ball, "target")
+	if ok then
+		if typeof(value) == "Instance" and value:IsA("Player") then
+			return value
+		elseif type(value) == "string" then
+			if value == LocalPlayer.Name then
+				return LocalPlayer
+			end
+			return Players:FindFirstChild(value)
+		end
+	end
+	local ok2, value2 = pcall(ball.GetAttribute, ball, "Target")
+	if ok2 then
+		if typeof(value2) == "Instance" and value2:IsA("Player") then
+			return value2
+		elseif type(value2) == "string" then
+			if value2 == LocalPlayer.Name then
+				return LocalPlayer
+			end
+			return Players:FindFirstChild(value2)
+		end
+	end
+	return nil
+end
+
+local function FindParryRemote(parent, depth)
+	if depth > 4 then
+		return nil
+	end
+	for _, child in ipairs(parent:GetChildren()) do
+		if child:IsA("RemoteEvent") then
+			if string.find(string.lower(child.Name), "parry", 1, true) then
+				return child
+			end
+		elseif child:IsA("Folder") then
+			local found = FindParryRemote(child, depth + 1)
+			if found then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
+local function ResolveParrySignal()
+	if ParrySignal and ParryController and ParryController.Parent and type(ParrySignal.Fire) == "function" then
+		return ParrySignal
+	end
+	ParrySignal = nil
+	ParryController = nil
+	local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+	local packages = ReplicatedStorage:FindFirstChild("Packages")
+	local signalModule = packages and packages:FindFirstChild("Signal")
+	if not controllers or not signalModule then
+		return nil
+	end
+	for _, controller in ipairs(controllers:GetChildren()) do
+		if string.sub(controller.Name, 1, 15) == "SwordsController" then
+			local pryModule = controller:FindFirstChild("PRY")
+			if pryModule then
+				local moduleOk, parryHandler = pcall(require, pryModule)
+				if moduleOk and type(parryHandler) == "function" then
+					local signalOk, signalObject = pcall(function()
+						local Signal = require(signalModule)
+						return Signal.new()
+					end)
+					if signalOk and signalObject then
+						local connected = pcall(function()
+							signalObject:Connect(parryHandler)
+						end)
+						if connected then
+							ParrySignal = signalObject
+							ParryController = controller
+							return ParrySignal
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function GetClosestToCursor(camera, mousePosition)
+	local ray = camera:ScreenPointToRay(mousePosition.X, mousePosition.Y)
+	local rayFrame = CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction)
+	local bestDot, bestRoot = -math.huge, nil
+	local aliveFolder = workspace:FindFirstChild("Alive")
+	if not aliveFolder then
+		return nil
+	end
+	for _, character in ipairs(aliveFolder:GetChildren()) do
+		if character ~= LocalPlayer.Character then
+			local targetRoot = character:FindFirstChild("HumanoidRootPart")
+			if targetRoot then
+				local offset = targetRoot.Position - camera.CFrame.Position
+				if offset.Magnitude > 0.001 then
+					local dot = rayFrame.LookVector:Dot(offset.Unit)
+					if dot > bestDot then
+						bestDot = dot
+						bestRoot = targetRoot
+					end
+				end
+			end
+		end
+	end
+	return bestRoot
+end
+
+local function GetMouseVector(camera)
+	local mousePosition = Vector2.zero
+	pcall(function()
+		mousePosition = UserInputService:GetMouseLocation()
+	end)
+	if UserInputService.TouchEnabled and not UserInputService.MouseEnabled then
+		local viewport = camera.ViewportSize
+		return { viewport.X / 2, viewport.Y / 2 }
+	end
+	local closestRoot = GetClosestToCursor(camera, mousePosition)
+	if closestRoot then
+		local ok, projected = pcall(function()
+			return camera:WorldToScreenPoint(closestRoot.Position)
+		end)
+		if ok then
+			return { projected.X, projected.Y }
+		end
+	end
+	return { mousePosition.X, mousePosition.Y }
+end
+
+local function FireParrySignal(signal)
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return false
+	end
+	local eventData = {}
+	local aliveFolder = workspace:FindFirstChild("Alive")
+	if aliveFolder then
+		for _, character in ipairs(aliveFolder:GetChildren()) do
+			local targetRoot = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+			if targetRoot then
+				local ok, projected = pcall(function()
+					return camera:WorldToScreenPoint(targetRoot.Position)
+				end)
+				if ok then
+					eventData[character.Name] = projected
+				end
+			end
+		end
+	end
+	return pcall(function()
+		signal:Fire(0.5, camera.CFrame, eventData, GetMouseVector(camera), false)
+	end)
+end
+
+task.spawn(function()
+	local attempts = 0
+	while Alive and attempts < 120 do
+		attempts = attempts + 1
+		if not ParryRemote then
+			local ok, found = pcall(FindParryRemote, ReplicatedStorage, 0)
+			if ok and found then
+				ParryRemote = found
+			end
+		end
+		if not ParrySignal then
+			pcall(ResolveParrySignal)
+		end
+		if ParrySignal or ParryRemote then
+			return
+		end
+		if attempts == 15 then
+			Kuro:Notify({ Title = "Auto Parry", Content = "Parry handler not found yet, still searching." })
+		end
+		task.wait(1)
+	end
+end)
+
+local function CountRecent(now, window)
+	local count = 0
+	for i = #FireLog, 1, -1 do
+		if now - FireLog[i] <= window then
+			count = count + 1
+		else
+			break
+		end
+	end
+	return count
+end
+
+local function FireParry()
+	local now = os.clock()
+	if now < BlockUntil then
+		return false
+	end
+	local signal = ResolveParrySignal()
+	if not signal and not ParryRemote then
+		return false
+	end
+	local safe = Cfg.SafeMode
+	local minInterval = safe and 0.18 or 0.09
+	local perSecond = safe and 6 or 10
+	local sustained = safe and 18 or 25
+	if now - LastFire < minInterval then
+		return false
+	end
+	if CountRecent(now, 1) >= perSecond then
+		return false
+	end
+	if CountRecent(now, 5) >= sustained then
+		BlockUntil = now + 1
+		return false
+	end
+	local fired = false
+	if signal then
+		fired = FireParrySignal(signal)
+	end
+	if not fired and ParryRemote then
+		fired = pcall(function()
+			ParryRemote:FireServer()
+		end)
+	end
+	if fired then
+		LastFire = now
+		table.insert(FireLog, now)
+		for i = #FireLog, 1, -1 do
+			if now - FireLog[i] > 6 then
+				table.remove(FireLog, i)
+			else
+				break
+			end
+		end
+		return true
+	end
+	return false
+end
+
+local function RoundActive(character)
+	local aliveFolder = workspace:FindFirstChild("Alive")
+	if not aliveFolder or not character then
+		return true
+	end
+	return aliveFolder:FindFirstChild(character.Name) ~= nil
+end
+
+local function ExecuteGatedParry()
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not root or not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+	if not RoundActive(character) then
+		return false
+	end
+	local best = nil
+	for _, ball in ipairs(GetBalls()) do
+		pcall(function()
+			local toMe = root.Position - ball.Position
+			local distance = toMe.Magnitude
+			local target = GetBallTarget(ball)
+			local mine = target == LocalPlayer
+			if not mine and target == nil then
+				local velocity = ball.AssemblyLinearVelocity
+				local flatToMe = Vector3.new(toMe.X, 0, toMe.Z)
+				local flatVel = Vector3.new(velocity.X, 0, velocity.Z)
+				if flatToMe.Magnitude > 0.05 and flatVel.Magnitude > 0.05 and flatVel.Unit:Dot(flatToMe.Unit) > 0.65 then
+					mine = true
+				end
+			end
+			if mine and (not best or distance < best.Distance) then
+				best = { Ball = ball, Distance = distance }
+			end
+		end)
+	end
+	if not best then
+		return false
+	end
+	local hardMax = math.min(Cfg.Distance + 10, 34)
+	if Cfg.SafeMode and best.Distance > hardMax then
+		return false
+	end
+	if best.Distance > 44 then
+		return false
+	end
+	if Cfg.FaceTarget then
+		pcall(function()
+			root.CFrame = CFrame.lookAt(root.Position, Vector3.new(best.Ball.Position.X, root.Position.Y, best.Ball.Position.Z))
+		end)
+	end
+	local fired = FireParry()
+	if fired then
+		ParryState.Phase = "Parried"
+		ParryState.LastParry = os.clock()
+		ParryState.Burst = 1
+	end
+	return fired
+end
+
+local function ScheduleGatedParry(minDelay, maxDelay)
+	ParryState.Token = ParryState.Token + 1
+	local token = ParryState.Token
+	ParryState.Phase = "Arming"
+	local delay = minDelay + math.random() * math.max(maxDelay - minDelay, 0)
+	task.delay(delay, function()
+		if not Alive or not Cfg.AutoParry or ParryState.Token ~= token then
+			return
+		end
+		local ok, result = pcall(ExecuteGatedParry)
+		if (not ok) or result ~= true then
+			ParryState.Phase = "Idle"
+		end
+	end)
+end
+
+Connect(RunService.Heartbeat, function()
+	if not Alive or not Cfg.AutoParry then
+		return
+	end
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not root or not humanoid or humanoid.Health <= 0 or not RoundActive(character) then
+		ParryState.Phase = "Idle"
+		ParryState.Burst = 0
+		return
+	end
+	local balls = GetBalls()
+	if #balls == 0 then
+		ParryState.Phase = "Idle"
+		return
+	end
+	local now = os.clock()
+	local candidates = {}
+	for _, ball in ipairs(balls) do
+		pcall(function()
+			local velocity = ball.AssemblyLinearVelocity
+			local speed = velocity.Magnitude
+			if speed <= 1 then
+				return
+			end
+			local toMe = root.Position - ball.Position
+			local distance = toMe.Magnitude
+			if distance >= 60 then
+				return
+			end
+			local target = GetBallTarget(ball)
+			local aimedAtMe = target == LocalPlayer
+			if not aimedAtMe and target == nil and distance < 45 then
+				local flatToMe = Vector3.new(toMe.X, 0, toMe.Z)
+				local flatVel = Vector3.new(velocity.X, 0, velocity.Z)
+				if flatToMe.Magnitude > 0.05 and flatVel.Magnitude > 0.05 and flatVel.Unit:Dot(flatToMe.Unit) > 0.7 then
+					aimedAtMe = true
+				end
+			end
+			if aimedAtMe then
+				local closing = 0
+				if distance > 0.05 then
+					closing = velocity:Dot(toMe.Unit)
+				end
+				table.insert(candidates, { Ball = ball, Distance = distance, Speed = speed, Closing = closing })
+			end
+		end)
+	end
+	if #candidates == 0 then
+		ParryState.Phase = "Idle"
+		ParryState.Burst = 0
+		return
+	end
+	local pick = candidates[1]
+	for _, entry in ipairs(candidates) do
+		if Cfg.Priority == "Velocity" then
+			if entry.Speed > pick.Speed then
+				pick = entry
+			end
+		elseif Cfg.Priority == "Fastest" then
+			if entry.Closing > pick.Closing then
+				pick = entry
+			end
+		else
+			if entry.Distance < pick.Distance then
+				pick = entry
+			end
+		end
+	end
+	local distance = pick.Distance
+	if ParryState.Phase == "Parried" then
+		local expired = now - ParryState.LastParry > 1.6
+		local escaped = distance > 24
+		if Cfg.AntiDribble and not expired and not escaped then
+			local interval = math.max(Cfg.SpamInterval, 0.09) + math.random() * 0.05
+			if now - ParryState.LastParry >= interval then
+				if FireParry() then
+					ParryState.LastParry = now
+					ParryState.Burst = ParryState.Burst + 1
+				end
+				if ParryState.Burst >= 6 then
+					ParryState.Phase = "Idle"
+					ParryState.Burst = 0
+				end
+			end
+			return
+		end
+		ParryState.Phase = "Idle"
+		ParryState.Burst = 0
+	elseif ParryState.Phase == "Arming" then
+		return
+	end
+	if ParryState.Phase == "Idle" then
+		local timeToImpact = distance / math.max(pick.Closing, pick.Speed * 0.35, 1)
+		local inRange = distance <= Cfg.Distance
+		local inWindow = timeToImpact <= Cfg.Prediction
+		local superClose = distance <= 10
+		if inRange and (inWindow or superClose) then
+			ScheduleGatedParry(Cfg.DelayMin, Cfg.DelayMax)
+		end
+	end
+end)
+
+do
+	local immunityConnection = nil
+	local immunityFolder = nil
+	task.spawn(function()
+		while Alive do
+			local aliveFolder = workspace:FindFirstChild("Alive")
+			if aliveFolder and aliveFolder ~= immunityFolder then
+				if immunityConnection then
+					pcall(function()
+						immunityConnection:Disconnect()
+					end)
+				end
+				immunityFolder = aliveFolder
+				immunityConnection = Connect(aliveFolder.DescendantAdded, function(descendant)
+					if descendant.Name == "DRIBBLE_IMMUNITY" then
+						local myCharacter = LocalPlayer.Character
+						if myCharacter and descendant:IsDescendantOf(myCharacter) then
+							return
+						end
+						LastDribbleImmunity = os.clock()
+					end
+				end)
+			end
+			task.wait(2)
+		end
+	end)
+	local function WatchCharacter(character)
+		Connect(character.DescendantAdded, function(descendant)
+			if not Alive or not Cfg.AutoParry or not Cfg.AntiDribble then
+				return
+			end
+			if descendant.Name == "FAKE_HIGHLIGHT" then
+				if os.clock() - LastDribbleImmunity <= 1 and ParryState.Phase ~= "Arming" then
+					ScheduleGatedParry(0.03, 0.08)
+				end
+			end
+		end)
+	end
+	if LocalPlayer.Character then
+		task.spawn(WatchCharacter, LocalPlayer.Character)
+	end
+	Connect(LocalPlayer.CharacterAdded, function(character)
+		task.wait(0.1)
+		WatchCharacter(character)
+	end)
+end
+
+local function ApplyFullBright()
+	if Cfg.FullBright then
+		if not LightingBackup then
+			LightingBackup = {
+				Brightness = Lighting.Brightness,
+				Ambient = Lighting.Ambient,
+				OutdoorAmbient = Lighting.OutdoorAmbient,
+				ClockTime = Lighting.ClockTime,
+				GlobalShadows = Lighting.GlobalShadows,
+			}
+		end
+		pcall(function()
+			Lighting.Brightness = 2.5
+			Lighting.Ambient = Color3.fromRGB(178, 178, 183)
+			Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 183)
+			Lighting.ClockTime = 12.5
+			Lighting.GlobalShadows = false
+		end)
+	elseif LightingBackup then
+		pcall(function()
+			Lighting.Brightness = LightingBackup.Brightness
+			Lighting.Ambient = LightingBackup.Ambient
+			Lighting.OutdoorAmbient = LightingBackup.OutdoorAmbient
+			Lighting.ClockTime = LightingBackup.ClockTime
+			Lighting.GlobalShadows = LightingBackup.GlobalShadows
+		end)
+		LightingBackup = nil
+	end
+end
+
+local function ApplyTimeOfDay()
+	local clockTime = 13
+	if Cfg.TimeOfDay == "Dawn" then
+		clockTime = 6.4
+	elseif Cfg.TimeOfDay == "Dusk" then
+		clockTime = 18.2
+	elseif Cfg.TimeOfDay == "Night" then
+		clockTime = 0.2
+	end
+	pcall(function()
+		Lighting.ClockTime = clockTime
+	end)
+end
+
+local function ApplyFieldOfView()
+	pcall(function()
+		local camera = workspace.CurrentCamera
+		if camera then
+			camera.FieldOfView = Cfg.FieldOfView
+		end
+	end)
+end
+
+local function ApplyMovement()
+	pcall(function()
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not humanoid then
+			return
+		end
+		humanoid.WalkSpeed = Cfg.WalkSpeed * (BoostActive and 2 or 1)
+		humanoid.JumpPower = Cfg.JumpPower
+		humanoid.JumpHeight = Cfg.JumpPower * 0.144
+	end)
+end
+
+Connect(LocalPlayer.CharacterAdded, function()
+	task.wait(0.2)
+	ApplyMovement()
+end)
+
+local function EnsureVisuals()
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local character = player.Character
+			if character and character:FindFirstChild("HumanoidRootPart") then
+				local highlight = character:FindFirstChild("KuroESP")
+				if Cfg.PlayerESP then
+					if not highlight then
+						highlight = Instance.new("Highlight")
+						highlight.Name = "KuroESP"
+						highlight.Adornee = character
+						highlight.Parent = character
+					end
+					highlight.FillColor = Cfg.ESPBoxColor
+					highlight.OutlineColor = Cfg.ESPBoxColor
+					highlight.FillTransparency = 0.72
+					highlight.OutlineTransparency = 0
+					highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				elseif highlight then
+					highlight:Destroy()
+				end
+				local head = character:FindFirstChild("Head")
+				local tag = head and head:FindFirstChild("KuroTag")
+				if Cfg.NameTags then
+					if not tag and head then
+						tag = Instance.new("BillboardGui")
+						tag.Name = "KuroTag"
+						tag.Size = UDim2.new(0, 120, 0, 28)
+						tag.StudsOffset = Vector3.new(0, 2.4, 0)
+						tag.AlwaysOnTop = true
+						tag.Adornee = head
+						tag.Parent = head
+						local label = Instance.new("TextLabel")
+						label.Size = UDim2.new(1, 0, 1, 0)
+						label.BackgroundTransparency = 1
+						label.Font = Enum.Font.GothamMedium
+						label.TextSize = 12
+						label.TextColor3 = Color3.fromRGB(255, 255, 255)
+						label.TextStrokeTransparency = 0.4
+						label.Text = player.Name
+						label.Parent = tag
+					end
+				elseif tag then
+					tag:Destroy()
+				end
+			end
+		end
+	end
+	for _, ball in ipairs(GetBalls()) do
+		local highlight = ball:FindFirstChild("KuroBall")
+		if Cfg.BallHighlight then
+			if not highlight then
+				highlight = Instance.new("Highlight")
+				highlight.Name = "KuroBall"
+				highlight.Adornee = ball
+				highlight.Parent = ball
+			end
+			highlight.FillColor = Cfg.TracerColor
+			highlight.OutlineColor = Cfg.TracerColor
+			highlight.FillTransparency = 0.65
+			highlight.OutlineTransparency = 0
+		elseif highlight then
+			highlight:Destroy()
+		end
+	end
+end
+
+task.spawn(function()
+	while Alive do
+		pcall(EnsureVisuals)
+		task.wait(0.4)
+	end
+end)
+
+local function NewLine()
+	if not DrawingOK then
+		return nil
+	end
+	local ok, line = pcall(function()
+		return Drawing.new("Line")
+	end)
+	if ok then
+		return line
+	end
+	return nil
+end
+
+Connect(RunService.RenderStepped, function()
+	if not Alive then
+		return
+	end
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	local viewport = camera.ViewportSize
+	local originY = viewport.Y
+	if Cfg.TracerOrigin == "Top" then
+		originY = 0
+	elseif Cfg.TracerOrigin == "Center" then
+		originY = viewport.Y * 0.5
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local line = TracerLines[player]
+			local character = player.Character
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			local shouldDraw = Cfg.Tracers and root ~= nil and DrawingOK
+			if shouldDraw then
+				local point, onScreen = camera:WorldToViewportPoint(root.Position)
+				if onScreen then
+					if not line then
+						line = NewLine()
+						TracerLines[player] = line
+					end
+					if line then
+						line.Visible = true
+						line.From = Vector2.new(viewport.X * 0.5, originY)
+						line.To = Vector2.new(point.X, point.Y)
+						line.Color = Cfg.ESPBoxColor
+						line.Thickness = 1
+						line.Transparency = 0.3
+					end
+				elseif line then
+					line.Visible = false
+				end
+			elseif line then
+				line.Visible = false
+			end
+		end
+	end
+	if Cfg.BallTracer and DrawingOK then
+		local character = LocalPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local balls = GetBalls()
+		if root and #balls > 0 then
+			local ball = balls[1]
+			local ballPoint, ballOn = camera:WorldToViewportPoint(ball.Position)
+			local myPoint, myOn = camera:WorldToViewportPoint(root.Position)
+			if ballOn and myOn then
+				if not BallTracerLine then
+					BallTracerLine = NewLine()
+				end
+				if BallTracerLine then
+					BallTracerLine.Visible = true
+					BallTracerLine.From = Vector2.new(myPoint.X, myPoint.Y)
+					BallTracerLine.To = Vector2.new(ballPoint.X, ballPoint.Y)
+					BallTracerLine.Color = Cfg.TracerColor
+					BallTracerLine.Thickness = 2
+					BallTracerLine.Transparency = 0.2
+				end
+			elseif BallTracerLine then
+				BallTracerLine.Visible = false
+			end
+		end
+	elseif BallTracerLine then
+		BallTracerLine.Visible = false
+	end
+end)
+
+Connect(Players.PlayerRemoving, function(player)
+	local line = TracerLines[player]
+	if line then
+		pcall(function()
+			line:Remove()
+		end)
+		TracerLines[player] = nil
+	end
+end)
+
+Connect(UserInputService.JumpRequest, function()
+	if not Alive or not Cfg.InfiniteJump then
+		return
+	end
+	pcall(function()
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end)
+end)
+
+Connect(LocalPlayer.Idled, function()
+	if not Alive or not Cfg.AntiAFK then
+		return
+	end
+	if VirtualUser then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton1(Vector2.new())
+		end)
+	end
+end)
+
+local function RestoreAll()
+	pcall(function()
+		for _, player in ipairs(Players:GetPlayers()) do
+			local character = player.Character
+			if character then
+				local highlight = character:FindFirstChild("KuroESP")
+				if highlight then
+					highlight:Destroy()
+				end
+				local head = character:FindFirstChild("Head")
+				local tag = head and head:FindFirstChild("KuroTag")
+				if tag then
+					tag:Destroy()
+				end
+			end
+		end
+		for _, ball in ipairs(GetBalls()) do
+			local highlight = ball:FindFirstChild("KuroBall")
+			if highlight then
+				highlight:Destroy()
+			end
+		end
+	end)
+	pcall(function()
+		if LightingBackup then
+			Lighting.Brightness = LightingBackup.Brightness
+			Lighting.Ambient = LightingBackup.Ambient
+			Lighting.OutdoorAmbient = LightingBackup.OutdoorAmbient
+			Lighting.ClockTime = LightingBackup.ClockTime
+			Lighting.GlobalShadows = LightingBackup.GlobalShadows
+		end
+	end)
+	pcall(function()
+		local camera = workspace.CurrentCamera
+		if camera then
+			camera.FieldOfView = 70
+		end
+	end)
+	pcall(function()
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid.WalkSpeed = 16
+			humanoid.JumpPower = 50
+		end
+	end)
+	for _, line in pairs(TracerLines) do
+		pcall(function()
+			line.Visible = false
+			line:Remove()
+		end)
+	end
+	TracerLines = {}
+	if BallTracerLine then
+		pcall(function()
+			BallTracerLine.Visible = false
+			BallTracerLine:Remove()
+		end)
+		BallTracerLine = nil
+	end
+end
+
+local OriginalDestroy = Kuro.Destroy
+function Kuro:Destroy()
+	Alive = false
+	pcall(RestoreAll)
+	OriginalDestroy(self)
+end
+
 local Window = Kuro:CreateWindow({
 	Name = "KURO",
 	Subtitle = "v1.0",
@@ -3105,16 +4001,19 @@ local SettingsTab = Window:CreateTab({ Name = "Settings" })
 
 local AutoParry = Combat:CreateHeroModule({
 	Name = "Auto Parry",
-	Description = "Predicts incoming attacks and parries inside the optimal distance window.",
+	Description = "Predicts the ball and parries inside a validated window. Every parry is rate limited to stay under anti-cheat thresholds.",
 	Tag = "Signature",
 	Default = false,
 	Keybind = Enum.KeyCode.F,
 	MobileButton = true,
 	Flag = "AutoParry",
 	Callback = function(value)
+		Cfg.AutoParry = value
+		ParryState.Phase = "Idle"
+		ParryState.Burst = 0
 		Kuro:SetDynamicIsland(value, "KURO • Auto Parry Active")
 		if value then
-			Kuro:Notify({ Title = "Auto Parry", Content = "Enabled. Prediction is now live." })
+			Kuro:Notify({ Title = "Auto Parry", Content = "Enabled. Safe Mode is " .. (Cfg.SafeMode and "ON" or "OFF") .. "." })
 		else
 			Kuro:Notify({ Title = "Auto Parry", Content = "Disabled." })
 		end
@@ -3123,42 +4022,58 @@ local AutoParry = Combat:CreateHeroModule({
 
 AutoParry:CreateSlider({
 	Name = "Prediction Window",
+	Description = "Parries once the ball is this many seconds from reaching you.",
 	Min = 0.05,
 	Max = 0.5,
 	Default = 0.18,
 	Increment = 0.01,
 	Suffix = "s",
 	Flag = "ParryPrediction",
+	Callback = function(value)
+		Cfg.Prediction = value
+	end,
 })
 
 AutoParry:CreateToggle({
 	Name = "Face Target",
 	Default = true,
 	Flag = "ParryFaceTarget",
+	Callback = function(value)
+		Cfg.FaceTarget = value
+	end,
 })
 
 local GridTop = Combat:CreateBentoRow()
 local DistanceCard = GridTop:CreateCard({ Title = "Parry Distance" })
 DistanceCard:CreateSlider({
 	Name = "Distance",
-	Min = 5,
-	Max = 60,
-	Default = 22,
+	Description = "Hard capped at 32 studs, higher values flag out of range parries.",
+	Min = 4,
+	Max = 32,
+	Default = 14,
 	Increment = 0.5,
 	Suffix = " studs",
 	ShowStepper = true,
 	Flag = "ParryDistance",
+	Callback = function(value)
+		Cfg.Distance = value
+	end,
 })
 local DelayCard = GridTop:CreateCard({ Title = "Delay Range" })
 DelayCard:CreateRangeSlider({
 	Name = "Delay",
+	Description = "Randomized human reaction delay before every parry.",
 	Min = 0,
-	Max = 1,
+	Max = 0.5,
 	DefaultMin = 0.05,
 	DefaultMax = 0.18,
 	Increment = 0.01,
 	Suffix = "s",
 	Flag = "ParryDelay",
+	Callback = function(value)
+		Cfg.DelayMin = value.Min
+		Cfg.DelayMax = value.Max
+	end,
 })
 
 local GridBottom = Combat:CreateBentoRow()
@@ -3168,10 +4083,14 @@ PriorityCard:CreateSegmented({
 	Options = { "Closest", "Velocity", "Fastest" },
 	Default = "Closest",
 	Flag = "TargetPriority",
+	Callback = function(value)
+		Cfg.Priority = value
+	end,
 })
 local TracerCard = GridBottom:CreateCard({ Title = "Tracer Color" })
 TracerCard:CreateColorpicker({
 	Name = "Tracer",
+	Description = "Color of the ball tracer and ball highlight.",
 	Default = Color3.fromRGB(94, 148, 255),
 	Presets = {
 		Color3.fromRGB(94, 148, 255),
@@ -3181,42 +4100,224 @@ TracerCard:CreateColorpicker({
 		Color3.fromRGB(255, 255, 255),
 	},
 	Flag = "TracerColor",
+	Callback = function(value)
+		Cfg.TracerColor = value
+	end,
+})
+
+local DribbleCard = Combat:CreateCard({ Title = "Anti Dribble", FullWidth = true })
+DribbleCard:CreateToggle({
+	Name = "Anti Dribble",
+	Description = "Answers rapid returns with jittered burst parries through the rate limiter, never frame spam.",
+	Default = false,
+	Flag = "AntiDribble",
+	Callback = function(value)
+		Cfg.AntiDribble = value
+		Kuro:Notify({ Title = "Anti Dribble", Content = value and "Burst mode enabled." or "Burst mode disabled." })
+	end,
+})
+DribbleCard:CreateSlider({
+	Name = "Burst Interval",
+	Description = "Base spacing between burst parries, randomized every time.",
+	Min = 0.09,
+	Max = 0.25,
+	Default = 0.13,
+	Increment = 0.01,
+	Suffix = "s",
+	ShowStepper = false,
+	Flag = "SpamInterval",
+	Callback = function(value)
+		Cfg.SpamInterval = value
+	end,
+})
+
+local GuardCard = Combat:CreateCard({ Title = "Parry Guard", FullWidth = true })
+GuardCard:CreateToggle({
+	Name = "Safe Mode",
+	Description = "Strict rate profile: max 6 parries per second, 18 per 5 seconds, full range and target validation.",
+	Default = true,
+	Flag = "ParrySafeMode",
+	Callback = function(value)
+		Cfg.SafeMode = value
+		if value then
+			Kuro:Notify({ Title = "Parry Guard", Content = "Safe Mode on. Strict rate limits enforced." })
+		else
+			Kuro:Notify({ Title = "Parry Guard", Content = "Safe Mode off. Limits relaxed but still capped at 10 per second." })
+		end
+	end,
+})
+GuardCard:CreateParagraph({
+	Title = "Why kicks happened",
+	Text = "The old build fired parries the instant a target or dribble event arrived, with zero reaction delay and no rate cap. During a dribble standoff that stacked up to 15 or more handler calls per second on top of the auto parry fires, a pattern no human can produce, so the anti-cheat kicked you. Every parry now passes one gate with spacing, per-second and sustained caps, validates that the ball is actually targeting you inside range, and lands after a randomized reaction delay.",
 })
 
 local Highlights = Visuals:CreateCard({ Title = "Highlights" })
-Highlights:CreateToggle({ Name = "Player ESP", Description = "Draw boxes around every player.", Default = true, Flag = "PlayerESP" })
-Highlights:CreateToggle({ Name = "Name Tags", Default = false, Flag = "NameTags" })
-Highlights:CreateColorpicker({ Name = "Box Color", Default = Color3.fromRGB(255, 255, 255), Flag = "ESPBoxColor" })
+Highlights:CreateToggle({
+	Name = "Player ESP",
+	Description = "Outlines every player through walls.",
+	Default = false,
+	Flag = "PlayerESP",
+	Callback = function(value)
+		Cfg.PlayerESP = value
+	end,
+})
+Highlights:CreateToggle({
+	Name = "Name Tags",
+	Default = false,
+	Flag = "NameTags",
+	Callback = function(value)
+		Cfg.NameTags = value
+	end,
+})
+Highlights:CreateColorpicker({
+	Name = "Box Color",
+	Default = Color3.fromRGB(255, 255, 255),
+	Presets = {
+		Color3.fromRGB(255, 255, 255),
+		Color3.fromRGB(94, 148, 255),
+		Color3.fromRGB(255, 95, 86),
+		Color3.fromRGB(52, 199, 89),
+	},
+	Flag = "ESPBoxColor",
+	Callback = function(value)
+		Cfg.ESPBoxColor = value
+	end,
+})
 local Effects = Visuals:CreateCard({ Title = "Effects" })
-Effects:CreateToggle({ Name = "Tracers", Default = false, Flag = "Tracers" })
-Effects:CreateDropdown({ Name = "Tracer Origin", Options = { "Top", "Center", "Bottom" }, Default = "Bottom", Flag = "TracerOrigin" })
-Visuals:CreateToggle({ Name = "Full Bright", Default = false, Flag = "FullBright" })
+Effects:CreateToggle({
+	Name = "Tracers",
+	Description = "Screen edge lines to every player. Requires Drawing support.",
+	Default = false,
+	Flag = "Tracers",
+	Callback = function(value)
+		Cfg.Tracers = value
+		if value and not DrawingOK then
+			Kuro:Notify({ Title = "Tracers", Content = "Your executor does not expose the Drawing API, tracers are unavailable." })
+		end
+	end,
+})
+Effects:CreateDropdown({
+	Name = "Tracer Origin",
+	Options = { "Top", "Center", "Bottom" },
+	Default = "Bottom",
+	Flag = "TracerOrigin",
+	Callback = function(value)
+		Cfg.TracerOrigin = value
+	end,
+})
+Visuals:CreateToggle({
+	Name = "Full Bright",
+	Default = false,
+	Flag = "FullBright",
+	Callback = function(value)
+		Cfg.FullBright = value
+		ApplyFullBright()
+	end,
+})
 
 local Movement = PlayerTab:CreateCard({ Title = "Movement" })
-Movement:CreateSlider({ Name = "Walk Speed", Min = 16, Max = 100, Default = 16, Increment = 1, Suffix = " spd", Flag = "WalkSpeed" })
-Movement:CreateSlider({ Name = "Jump Power", Min = 50, Max = 200, Default = 50, Increment = 1, Suffix = " jp", Flag = "JumpPower" })
+Movement:CreateSlider({
+	Name = "Walk Speed",
+	Min = 16,
+	Max = 100,
+	Default = 16,
+	Increment = 1,
+	Suffix = " spd",
+	Flag = "WalkSpeed",
+	Callback = function(value)
+		Cfg.WalkSpeed = value
+		ApplyMovement()
+	end,
+})
+Movement:CreateSlider({
+	Name = "Jump Power",
+	Min = 50,
+	Max = 200,
+	Default = 50,
+	Increment = 1,
+	Suffix = " jp",
+	Flag = "JumpPower",
+	Callback = function(value)
+		Cfg.JumpPower = value
+		ApplyMovement()
+	end,
+})
 Movement:CreateKeybind({
 	Name = "Speed Boost",
 	Description = "Hold to double your walk speed.",
 	Default = Enum.KeyCode.Q,
 	Mode = "Hold",
 	Flag = "SpeedBoost",
+	Callback = function(active)
+		BoostActive = active and true or false
+		ApplyMovement()
+	end,
 })
-PlayerTab:CreateToggle({ Name = "Infinite Jump", Default = false, Flag = "InfiniteJump" })
-PlayerTab:CreateInput({ Name = "Chat Prefix", Placeholder = "Enter a prefix...", Default = "/", Flag = "ChatPrefix" })
-PlayerTab:CreateParagraph({ Title = "Note", Text = "Movement changes apply locally and reset when your character respawns." })
+PlayerTab:CreateToggle({
+	Name = "Infinite Jump",
+	Default = false,
+	Flag = "InfiniteJump",
+	Callback = function(value)
+		Cfg.InfiniteJump = value
+	end,
+})
+PlayerTab:CreateToggle({
+	Name = "Anti AFK",
+	Description = "Blocks the idle timer so you never get disconnected.",
+	Default = false,
+	Flag = "AntiAFK",
+	Callback = function(value)
+		Cfg.AntiAFK = value
+	end,
+})
+PlayerTab:CreateParagraph({ Title = "Note", Text = "Movement values apply locally and are reapplied when your character respawns." })
 
 local Environment = World:CreateCard({ Title = "Environment" })
-Environment:CreateDropdown({ Name = "Time of Day", Options = { "Dawn", "Day", "Dusk", "Night" }, Default = "Day", Flag = "TimeOfDay" })
-Environment:CreateSegmented({ Name = "Weather", Options = { "Clear", "Rain", "Snow" }, Default = "Clear", Flag = "Weather" })
 Environment:CreateDropdown({
-	Name = "Whitelist",
-	Options = { "Steve", "Alex", "Notch", "Herobrine", "Villager" },
-	Multi = true,
-	Searchable = true,
-	Flag = "WorldWhitelist",
+	Name = "Time of Day",
+	Options = { "Dawn", "Day", "Dusk", "Night" },
+	Default = "Day",
+	Flag = "TimeOfDay",
+	Callback = function(value)
+		Cfg.TimeOfDay = value
+		ApplyTimeOfDay()
+	end,
 })
-World:CreateSlider({ Name = "Field of View", Min = 60, Max = 120, Default = 70, Increment = 1, Suffix = " fov", Flag = "FieldOfView" })
+Environment:CreateSlider({
+	Name = "Field of View",
+	Min = 60,
+	Max = 120,
+	Default = 70,
+	Increment = 1,
+	Suffix = " fov",
+	Flag = "FieldOfView",
+	Callback = function(value)
+		Cfg.FieldOfView = value
+		ApplyFieldOfView()
+	end,
+})
+local BallCard = World:CreateCard({ Title = "Ball" })
+BallCard:CreateToggle({
+	Name = "Ball Highlight",
+	Description = "Outlines the ball in your tracer color.",
+	Default = false,
+	Flag = "BallHighlight",
+	Callback = function(value)
+		Cfg.BallHighlight = value
+	end,
+})
+BallCard:CreateToggle({
+	Name = "Ball Tracer",
+	Description = "Draws a line from you to the ball. Requires Drawing support.",
+	Default = false,
+	Flag = "BallTracer",
+	Callback = function(value)
+		Cfg.BallTracer = value
+		if value and not DrawingOK then
+			Kuro:Notify({ Title = "Ball Tracer", Content = "Your executor does not expose the Drawing API, tracers are unavailable." })
+		end
+	end,
+})
 
 local ConfigCard = SettingsTab:CreateCard({ Title = "Configuration" })
 local ConfigNameInput = ConfigCard:CreateInput({ Name = "Config Name", Placeholder = "default", Default = "" })
